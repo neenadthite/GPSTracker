@@ -1,0 +1,69 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GpsTracker Dashboard</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  body { margin:0; font-family:system-ui, sans-serif; }
+  #map { height: 75vh; }
+  #panel { padding: 10px 16px; font-size: 14px; }
+  #panel span { margin-right: 18px; }
+  .event { color: #b00; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+  <span id="pos">Waiting for data...</span>
+  <span id="meta"></span>
+  <div id="events"></div>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const map = L.map('map').setView([20, 78], 5);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19}).addTo(map);
+let marker = null, track = null, fence = null;
+
+function setFence() {
+  const params = new URLSearchParams(location.search);
+  const lat = parseFloat(params.get('flat')), lon = parseFloat(params.get('flon'));
+  const r = parseFloat(params.get('fradius'));
+  if (!isNaN(lat) && !isNaN(lon) && !isNaN(r)) {
+    fence = L.circle([lat, lon], {radius: r, color: 'red'}).addTo(map);
+  }
+}
+
+async function refresh() {
+  try {
+    const [points, events] = await Promise.all([
+      fetch('api/track').then(r => r.json()),
+      fetch('api/events').then(r => r.json())
+    ]);
+    if (points.length) {
+      const last = points[points.length - 1];
+      const latlngs = points.map(p => [p.lat, p.lon]);
+      if (!marker) marker = L.marker([last.lat, last.lon]).addTo(map);
+      else marker.setLatLng([last.lat, last.lon]);
+      if (!track) track = L.polyline(latlngs, {color: 'blue'}).addTo(map);
+      else track.setLatLngs(latlngs);
+      map.setView([last.lat, last.lon], Math.max(map.getZoom(), 15));
+      document.getElementById('pos').textContent =
+        `Last fix: ${last.lat.toFixed(5)}, ${last.lon.toFixed(5)}`;
+      document.getElementById('meta').textContent =
+        `Battery ${last.battery}% · accuracy ${Math.round(last.acc)} m · ` +
+        `updated ${new Date(last.received || last.time).toLocaleTimeString()}` +
+        (last.inside === true ? ' · INSIDE fence' : last.inside === false ? ' · outside fence' : '');
+    }
+    document.getElementById('events').innerHTML = events.slice(-10).reverse()
+      .map(e => `<div class="event">${e.event} geofence at ${e.lat.toFixed(5)},${e.lon.toFixed(5)} - ${new Date(e.time).toLocaleString()}</div>`)
+      .join('');
+  } catch (err) { /* retry next tick */ }
+}
+setFence();
+refresh();
+setInterval(refresh, 15000);
+</script>
+</body>
+</html>
