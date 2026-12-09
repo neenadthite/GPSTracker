@@ -18,10 +18,6 @@ import android.os.Bundle;
 import android.os.IBinder;
 import android.telephony.PhoneNumberUtils;
 import android.telephony.SmsManager;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -34,20 +30,23 @@ public class TrackerService extends Service implements LocationListener {
 
     private LocationManager locationManager;
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private FirebaseUploader uploader;
     private Boolean insideFence = null;
 
     @Override
     public void onCreate() {
         super.onCreate();
-        channel(CHANNEL, "Tracking", NotificationManager.IMPORTANCE_LOW);
-        channel(ALERT_CHANNEL, "Geofence alerts", NotificationManager.IMPORTANCE_HIGH);
-        Notification notification = new Notification.Builder(this, CHANNEL)
+        if (Build.VERSION.SDK_INT >= 26) {
+            channel(CHANNEL, "Tracking", NotificationManager.IMPORTANCE_LOW);
+            channel(ALERT_CHANNEL, "Geofence alerts", NotificationManager.IMPORTANCE_HIGH);
+        }
+        Notification notification = notificationBuilder(CHANNEL)
                 .setContentTitle("GpsTracker active")
-                .setContentText("Checking geofence for SMS alerts — no uploads")
+                .setContentText("Tracking location for geofence alerts")
                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
                 .setContentIntent(PendingIntent.getActivity(this, 0,
                         new Intent(this, MainActivity.class),
-                        PendingIntent.FLAG_IMMUTABLE))
+                        Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0))
                 .setOngoing(true)
                 .build();
         if (Build.VERSION.SDK_INT >= 29) {
@@ -56,7 +55,8 @@ public class TrackerService extends Service implements LocationListener {
             startForeground(1, notification);
         }
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+        uploader = new FirebaseUploader(this);
+        if (checkCallingOrSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             Store.log(this, "Tracking started without location permission - stopping");
             stopSelf();
             return;
@@ -75,7 +75,7 @@ public class TrackerService extends Service implements LocationListener {
     }
 
     private Location bestKnown() {
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+        if (checkCallingOrSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             return null;
         }
         Location best = null;
@@ -96,6 +96,7 @@ public class TrackerService extends Service implements LocationListener {
                 location.getLongitude(), location.getAccuracy());
         prefs.edit().putString("lastFix", text).putLong("lastFixTime", location.getTime()).apply();
         checkFence(location, prefs);
+        io.execute(() -> uploader.uploadPosition(positionJson(location)));
     }
 
     private void checkFence(Location location, SharedPreferences prefs) {
@@ -114,20 +115,21 @@ public class TrackerService extends Service implements LocationListener {
         insideFence = inside;
         String event = inside ? "ENTERED" : "EXITED";
         Store.log(this, "Geofence " + event + " at " + location.getLatitude() + "," + location.getLongitude());
-        Notification alert = new Notification.Builder(this, ALERT_CHANNEL)
+        Notification alert = notificationBuilder(ALERT_CHANNEL)
                 .setContentTitle("Geofence " + event.toLowerCase(Locale.ROOT))
                 .setContentText("Device " + event + " the defined zone")
                 .setSmallIcon(android.R.drawable.ic_dialog_alert)
                 .setAutoCancel(true)
                 .build();
-        getSystemService(NotificationManager.class).notify(2, alert);
+        ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(2, alert);
         sendAlertSms(event, location, prefs);
+        io.execute(() -> uploader.uploadEvent(eventJson(location, event)));
     }
 
     private void sendAlertSms(String event, Location location, SharedPreferences prefs) {
         String number = prefs.getString("alertNumber", "");
         if (number.isEmpty()) return;
-        if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+        if (checkCallingOrSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
             Store.log(this, "SMS alert skipped: SEND_SMS permission missing");
             return;
         }
@@ -151,14 +153,8 @@ public class TrackerService extends Service implements LocationListener {
         }
     }
 
-    private void upload(Location location) {
-        SharedPreferences prefs = Store.prefs(this);
-        io.execute(() -> post(positionJson(location)));
-    }
-
     private String positionJson(Location location) {
-        SharedPreferences prefs = Store.prefs(this);
-        return "{\"type\":\"position\",\"device\":\"" + deviceId(prefs)
+        return "{\"type\":\"position\",\"device\":\"" + uploader.deviceId()
                 + "\",\"lat\":" + location.getLatitude() + ",\"lon\":" + location.getLongitude()
                 + ",\"acc\":" + location.getAccuracy() + ",\"time\":" + location.getTime()
                 + ",\"battery\":" + Store.battery(this)
@@ -166,48 +162,27 @@ public class TrackerService extends Service implements LocationListener {
     }
 
     private String eventJson(Location location, String event) {
-        return "{\"type\":\"geofence\",\"device\":\"" + deviceId(Store.prefs(this))
+        return "{\"type\":\"geofence\",\"device\":\"" + uploader.deviceId()
                 + "\",\"event\":\"" + event + "\",\"lat\":" + location.getLatitude()
                 + ",\"lon\":" + location.getLongitude() + ",\"time\":" + location.getTime() + "}";
     }
 
-    private static String deviceId(SharedPreferences prefs) {
-        String id = prefs.getString("deviceId", "");
-        if (id.isEmpty()) {
-            id = "nokia-" + Long.toHexString(System.currentTimeMillis());
-            prefs.edit().putString("deviceId", id).apply();
+    private Notification.Builder notificationBuilder(String id) {
+        if (Build.VERSION.SDK_INT >= 26) return new Notification.Builder(this, id);
+        Notification.Builder builder = new Notification.Builder(this);
+        if (ALERT_CHANNEL.equals(id)) {
+            builder.setPriority(Notification.PRIORITY_HIGH).setDefaults(Notification.DEFAULT_ALL);
+        } else {
+            builder.setPriority(Notification.PRIORITY_LOW);
         }
-        return id;
-    }
-
-    private void post(String json) {
-        SharedPreferences prefs = Store.prefs(this);
-        String base = prefs.getString("serverUrl", "").trim();
-        if (base.isEmpty()) return;
-        try {
-            HttpURLConnection connection = (HttpURLConnection) new URL(base + "/api/location").openConnection();
-            connection.setRequestMethod("POST");
-            connection.setConnectTimeout(10_000);
-            connection.setReadTimeout(10_000);
-            connection.setDoOutput(true);
-            connection.setRequestProperty("Content-Type", "application/json");
-            String token = prefs.getString("token", "");
-            if (!token.isEmpty()) connection.setRequestProperty("X-Token", token);
-            OutputStream out = connection.getOutputStream();
-            out.write(json.getBytes(StandardCharsets.UTF_8));
-            out.close();
-            int code = connection.getResponseCode();
-            connection.disconnect();
-            if (code < 200 || code >= 300) Store.log(this, "Server replied HTTP " + code);
-            else prefs.edit().putLong("lastUploadOk", System.currentTimeMillis()).apply();
-        } catch (Exception exception) {
-            Store.log(this, "Upload failed: " + exception.getClass().getSimpleName());
-        }
+        return builder;
     }
 
     private void channel(String id, String name, int importance) {
-        NotificationChannel channel = new NotificationChannel(id, name, importance);
-        getSystemService(NotificationManager.class).createNotificationChannel(channel);
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel channel = new NotificationChannel(id, name, importance);
+            ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(channel);
+        }
     }
 
     @Override

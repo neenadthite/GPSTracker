@@ -1,5 +1,13 @@
 # GpsTracker
 
+## Current compatibility and mode (v1.2)
+
+- minSdk is now 22 (Android 5.1 OPPO 1201); newer Android phones remain supported.
+- Current app is SMS-only: server fields are hidden and position/event uploads are disabled. Firebase is deferred.
+- API 22 permissions are installation-time; runtime permission controls appear on API 23+, background location on API 29+, notification permission on API 33+.
+- Foreground-service startup and notification builders/channels are version-guarded. Android 5.1 uses startService followed by startForeground and legacy notifications.
+- Verified assembleDebug and lintDebug; APK signature verification for API 22 confirms v1 signing. Physical OPPO GPS/background/SMS testing is still required.
+
 Native Java Android app (minSdk 29, Android 10 Nokia 3.1 Plus) that turns a phone into a GPS tracker with geofencing, plus a zero-dependency Python server and a Leaflet/OpenStreetMap web dashboard. No third-party runtime dependencies in the app or server.
 
 ## Architecture

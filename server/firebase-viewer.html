@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GpsTracker Viewer</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  body { margin: 0; font-family: sans-serif; }
+  #map { position: absolute; inset: 0; }
+  #panel { position: absolute; top: 0; left: 0; right: 0; z-index: 1000;
+           background: rgba(255,255,255,0.95); padding: 8px 12px; font-size: 14px; }
+  #panel input { width: 100%; box-sizing: border-box; margin: 2px 0; }
+  #status { white-space: pre-wrap; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <div id="status">Loading…</div>
+  <div id="setup" class="hidden">
+    <input id="apiKey" placeholder="Firebase Web API key">
+    <input id="dbUrl" placeholder="https://xxx-default-rtdb.xxx.firebasedatabase.app">
+    <input id="deviceId" placeholder="Device ID shown in the tracker app">
+    <button onclick="save()">Save &amp; start viewing</button>
+  </div>
+</div>
+<div id="map"></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const KEY = 'gpstrackerViewer';
+let cfg = JSON.parse(localStorage.getItem(KEY) || 'null') || {};
+let token = null, tokenExp = 0, track = [], marker = null, line = null;
+
+const map = L.map('map').setView([0, 0], 2);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+
+function save() {
+  cfg = {
+    apiKey: document.getElementById('apiKey').value.trim(),
+    dbUrl: document.getElementById('dbUrl').value.trim().replace(/\/+$/, ''),
+    deviceId: document.getElementById('deviceId').value.trim()
+  };
+  localStorage.setItem(KEY, JSON.stringify(cfg));
+  token = null;
+  poll();
+}
+
+async function signIn() {
+  const r = await fetch('https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=' + cfg.apiKey, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: '{"returnSecureToken":true}'
+  });
+  const j = await r.json();
+  if (!j.idToken) throw new Error(j.error && j.error.message || 'sign-in failed');
+  token = j.idToken;
+  tokenExp = Date.now() + parseInt(j.expiresIn) * 1000 - 60000;
+}
+
+async function poll() {
+  const status = document.getElementById('status');
+  try {
+    if (!token || Date.now() > tokenExp) await signIn();
+    const base = cfg.dbUrl + '/devices/' + encodeURIComponent(cfg.deviceId);
+    const latest = await (await fetch(base + '/latest.json?auth=' + token)).json();
+    if (latest && latest.lat) {
+      const pos = [latest.lat, latest.lon];
+      const age = Math.round((Date.now() - latest.time) / 1000);
+      status.textContent = 'Last fix: ' + latest.lat.toFixed(6) + ', ' + latest.lon.toFixed(6)
+        + ' ±' + Math.round(latest.acc) + ' m — ' + age + 's ago'
+        + '\nBattery: ' + (latest.battery ?? '?') + '%   Inside geofence: '
+        + (latest.inside === null ? '?' : latest.inside);
+      if (!marker) marker = L.marker(pos).addTo(map); else marker.setLatLng(pos);
+      track.push(pos);
+      if (track.length > 500) track.shift();
+      if (!line) line = L.polyline(track, { color: 'blue' }).addTo(map); else line.setLatLngs(track);
+      map.setView(pos, Math.max(map.getZoom(), 16));
+      const events = await (await fetch(base + '/events.json?auth=' + token)).json();
+      if (events) {
+        const list = Object.values(events).slice(-5).reverse()
+          .map(e => e.event + ' ' + new Date(e.time).toLocaleTimeString()).join('\n');
+        if (list) status.textContent += '\n' + list;
+      }
+    } else {
+      status.textContent = 'No position yet — is tracking running on the device?';
+    }
+  } catch (e) {
+    status.textContent = 'Error: ' + e.message + ' (check API key, DB URL, device ID, rules)';
+  }
+  setTimeout(poll, 10000);
+}
+
+if (cfg.apiKey && cfg.dbUrl && cfg.deviceId) {
+  poll();
+} else {
+  document.getElementById('status').textContent = 'Enter your Firebase details:';
+  document.getElementById('setup').classList.remove('hidden');
+  ['apiKey', 'dbUrl', 'deviceId'].forEach(id => document.getElementById(id).value = cfg[id] || '');
+}
+</script>
+</body>
+</html>

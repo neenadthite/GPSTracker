@@ -21,8 +21,8 @@ import java.util.Date;
 public class MainActivity extends Activity {
     private TextView status;
     private TextView history;
-    private EditText serverUrl;
-    private EditText token;
+    private EditText firebaseDbUrl;
+    private EditText firebaseKey;
     private EditText alertNumber;
     private EditText fenceLat;
     private EditText fenceLon;
@@ -46,29 +46,65 @@ public class MainActivity extends Activity {
         setContentView(scroll);
 
         TextView title = text(layout, "GpsTracker", 26);
-        title.setAccessibilityHeading(true);
+        if (android.os.Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         text(layout, "SMS geofence alerts — no server required", 16);
         status = text(layout, "", 18);
 
         text(layout, "SMS alerts", 20);
         alertNumber = input(layout, prefs.getString("alertNumber", ""), "Alert SMS number (+ country code)", InputType.TYPE_CLASS_PHONE);
+
+        text(layout, "Firebase live tracking (optional)", 20);
+        firebaseDbUrl = input(layout, prefs.getString("firebaseDbUrl", ""), "https://xxx-default-rtdb.xxx.firebasedatabase.app", InputType.TYPE_TEXT_VARIATION_URI);
+        firebaseKey = input(layout, prefs.getString("firebaseKey", ""), "Firebase Web API key", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        Switch firebaseSwitch = new Switch(this);
+        firebaseSwitch.setText("Upload location to Firebase");
+        firebaseSwitch.setChecked(prefs.getBoolean("firebaseEnabled", false));
+        layout.addView(firebaseSwitch);
+        firebaseSwitch.setOnCheckedChangeListener((button, checked) -> {
+            if (checked && (firebaseDbUrl.getText().toString().trim().isEmpty()
+                    || firebaseKey.getText().toString().trim().isEmpty())) {
+                toast("Enter the database URL and API key first");
+                firebaseSwitch.setChecked(false);
+                return;
+            }
+            prefs.edit().putBoolean("firebaseEnabled", checked).apply();
+            refresh();
+        });
+        text(layout, "Device ID (enter in viewer): " + prefs.getString("firebaseUid", "assigned after first upload"), 14);
+
         button(layout, "Save settings", view -> {
             prefs.edit()
                     .putString("alertNumber", alertNumber.getText().toString().trim())
+                    .putString("firebaseDbUrl", firebaseDbUrl.getText().toString().trim().replaceAll("/+$", ""))
+                    .putString("firebaseKey", firebaseKey.getText().toString().trim())
                     .apply();
             toast("Saved");
         });
 
         text(layout, "Permissions", 20);
-        button(layout, "1. Grant location permission", view ->
-                requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
-                        Manifest.permission.ACCESS_COARSE_LOCATION}, 1));
-        button(layout, "2. Allow location all the time", view ->
-                requestPermissions(new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, 2));
-        button(layout, "3. Grant SMS permission", view ->
-                requestPermissions(new String[]{Manifest.permission.SEND_SMS}, 3));
-        button(layout, "4. Grant notifications", view ->
-                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4));
+        if (android.os.Build.VERSION.SDK_INT >= 23) {
+            button(layout, "Grant location permission", view ->
+                    requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION}, 1));
+            button(layout, "Grant SMS permission", view ->
+                    requestPermissions(new String[]{Manifest.permission.SEND_SMS}, 3));
+        } else {
+            text(layout, "Location and SMS permissions are granted during installation. Allow them in the phone's app permission settings if prompted.", 14);
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            button(layout, "Allow location all the time", view -> {
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            android.net.Uri.parse("package:" + getPackageName())));
+                } else {
+                    requestPermissions(new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, 2);
+                }
+            });
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            button(layout, "Grant notifications", view ->
+                    requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4));
+        }
 
         text(layout, "Tracking", 20);
         button(layout, "Start tracking", view -> startTracking());
@@ -108,23 +144,28 @@ public class MainActivity extends Activity {
     }
 
     private void startTracking() {
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+        if (checkCallingOrSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             toast("Grant location permission first");
             return;
         }
-        if (checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+        if (android.os.Build.VERSION.SDK_INT >= 29
+                && checkCallingOrSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             toast("Allow location all the time (step 2) for background tracking");
             return;
         }
-        if (prefs.getString("alertNumber", "").trim().isEmpty()) {
-            toast("Save an alert SMS number first");
+        boolean smsConfigured = !prefs.getString("alertNumber", "").trim().isEmpty();
+        boolean firebaseEnabled = prefs.getBoolean("firebaseEnabled", false);
+        if (!smsConfigured && !firebaseEnabled) {
+            toast("Save an alert SMS number or enable Firebase first");
             return;
         }
-        if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
-            toast("Grant SMS permission first");
+        if (smsConfigured && checkCallingOrSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+            toast("Grant SMS permission for SMS alerts");
             return;
         }
-        startForegroundService(new Intent(this, TrackerService.class));
+        Intent service = new Intent(this, TrackerService.class);
+        if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(service);
+        else startService(service);
         tracking = true;
         refresh();
     }
@@ -151,11 +192,11 @@ public class MainActivity extends Activity {
     }
 
     private void useLastFix() {
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+        if (checkCallingOrSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             toast("Grant location permission first");
             return;
         }
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return;
+        if (checkCallingOrSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return;
         android.location.LocationManager manager =
                 (android.location.LocationManager) getSystemService(LOCATION_SERVICE);
         android.location.Location fix = manager.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER);
@@ -177,7 +218,9 @@ public class MainActivity extends Activity {
         status.setText("Last fix: " + last + age
                 + "\nTracking: " + (tracking ? "Running" : "Stopped")
                 + "\nGeofence: " + (prefs.getBoolean("fenceEnabled", false) ? "Enabled" : "Disabled")
-                + "\nMode: SMS only — no server or Firebase");
+                + "\nFirebase: " + (prefs.getBoolean("firebaseEnabled", false)
+                    ? "On, last upload " + (uploaded == 0 ? "never" : DateFormat.getTimeInstance().format(new Date(uploaded)))
+                    : "Off (SMS only)"));
         history.setText(prefs.getString("history", "No events yet."));
     }
 
