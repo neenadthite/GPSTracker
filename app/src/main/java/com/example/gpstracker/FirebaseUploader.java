@@ -92,14 +92,15 @@ final class FirebaseUploader {
             String auth = token(); // signs in first so deviceId() is real, not "pending"
             String base = Store.prefs(context).getString("firebaseDbUrl", "").trim().replaceAll("/+$", "");
             String path = "/devices/" + deviceId() + suffix;
-            int code = request(method, base + path + "?auth=" + auth, json, "application/json").code;
-            if (code >= 200 && code < 300) {
+            Response response = request(method, base + path + "?auth=" + auth, json, "application/json");
+            if (response.code >= 200 && response.code < 300) {
                 Store.prefs(context).edit().putLong("lastUploadOk", System.currentTimeMillis()).apply();
             } else {
-                Store.log(context, "Firebase " + label + " upload HTTP " + code);
+                Store.log(context, "Firebase " + label + " upload HTTP " + response.code + ": " + response.body);
             }
         } catch (Exception exception) {
-            Store.log(context, "Firebase " + label + " upload failed: " + exception.getClass().getSimpleName());
+            Store.log(context, "Firebase " + label + " upload failed: "
+                    + exception.getClass().getSimpleName() + " " + exception.getMessage());
         }
     }
 
@@ -130,11 +131,16 @@ final class FirebaseUploader {
     }
 
     private static String extractString(String json, String key) throws Exception {
-        String needle = "\"" + key + "\":\"";
-        int start = json.indexOf(needle);
-        if (start < 0) throw new Exception("Missing " + key + " in response: " + json);
-        int valueStart = start + needle.length();
-        return json.substring(valueStart, json.indexOf('"', valueStart));
+        int keyPos = json.indexOf("\"" + key + "\"");
+        if (keyPos < 0) throw new Exception("Missing " + key + " in response: " + json);
+        int colon = json.indexOf(':', keyPos);
+        int valueStart = colon + 1;
+        while (valueStart < json.length() && Character.isWhitespace(json.charAt(valueStart))) valueStart++;
+        if (valueStart >= json.length() || json.charAt(valueStart) != '"') {
+            throw new Exception("Bad " + key + " value in response: " + json);
+        }
+        int end = json.indexOf('"', ++valueStart);
+        return json.substring(valueStart, end);
     }
 
     private static long extractLong(String json, String key) throws Exception {
